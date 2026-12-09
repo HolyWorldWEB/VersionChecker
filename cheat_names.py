@@ -18,17 +18,25 @@ CHEAT_KEYWORDS = [
 ]
 
 
-def is_cheat_filename(filename: str) -> bool:
-    """Проверяет, содержит ли имя файла ключевые слова читов"""
-    for keyword in CHEAT_KEYWORDS:
-        if keyword in filename:
-            return True
-    return False
+def find_cheat_name(filename):
+    """
+    Ищет ключевое слово чита в имени файла (без учёта регистра).
 
+    Возвращает (keyword, full_match) или (None, False), где:
+      keyword    - найденное ключевое слово;
+      full_match - имя файла без ".jar" полностью совпадает с читом.
+    """
+    filename_lower = filename.lower()
 
-def get_detected_cheat(filename: str) -> str | None:
-    """Возвращает название обнаруженного чита или None"""
     for keyword in CHEAT_KEYWORDS:
-        if keyword in filename:
-            return keyword
-    return None
+        keyword_lower = keyword.lower()
+
+        if keyword_lower in filename_lower:
+            if '.' in filename_lower:
+                stem = filename_lower.rsplit('.', 1)[0]
+            else:
+                stem = filename_lower
+
+            return keyword, stem == keyword_lower
+
+    return None, False

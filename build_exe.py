@@ -64,7 +64,6 @@ params.extend([
     '--hidden-import=hashes',
     '--hidden-import=cheat_names',
     '--hidden-import=cheat_packages',
-    '--hidden-import=labymod_hashes',
 ])
 
 print("🚀 Начинаю сборку EXE файла...")

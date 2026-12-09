@@ -1,3 +1,4 @@
+import re
 import zipfile
 
 # Пакеты (папки) внутри JAR, наличие которых считается читом
@@ -7,7 +8,7 @@ CHEAT_PACKAGES = [
 ]
 
 # Точные имена .class файлов, наличие которых считается читом
-# Требуется полное совпадение имени (без частичных совпадений)
+# Требуется полное совпадение имени файла в JAR (сравнение без учёта регистра)
 CHEAT_CLASSES = [
     "AimAssist.class",
     "AimAssistModule.class",
@@ -23,10 +24,13 @@ CHEAT_CLASSES = [
     "FreeCamModule.class",
 ]
 
-# Специальные хеши файлов с кастомными сообщениями
-SPECIAL_HASHES = {
-    "83B1AE75C38055FB3B199065F6F023EB0D6F9D92CEAB8EB9F00A20AF969866E1": "Визуал, надо запустить и проверить вручную.",
-}
+_CHEAT_CLASSES_BY_LOWER = {class_name.lower(): class_name for class_name in CHEAT_CLASSES}
+
+
+def _signature_tokens(class_name: str) -> int:
+    """Количество смысловых частей в имени подписи: ESP -> 1, ESPModule -> 2"""
+    stem = class_name[:-len(".class")] if class_name.endswith(".class") else class_name
+    return len(re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+", stem))
 
 
 def _normalize_path(path: str) -> str:
@@ -34,12 +38,19 @@ def _normalize_path(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def scan_jar_for_cheats(jar_path: str) -> list[str]:
+def scan_jar_for_cheats(jar_path: str) -> tuple[list[str], str | None]:
     """
-    Сканирует JAR на наличие чит-пакетов и чит-классов.
-    Возвращает список строк с описанием найденного.
+    Сканирует оглавление JAR на наличие чит-пакетов и чит-классов.
+
+    Возвращает (found, error):
+      found - список строк с описанием найденного;
+      error - описание ошибки чтения архива или None.
+
+    Ошибка НЕ означает отсутствие чита: вызывающий код обязан
+    отнести такой файл к «не удалось проверить», а не к «чисто».
     """
     found = []
+
     try:
         with zipfile.ZipFile(jar_path, 'r') as zf:
             for info in zf.infolist():
@@ -55,29 +66,29 @@ def scan_jar_for_cheats(jar_path: str) -> list[str]:
                             found.append(desc)
                         break
 
-                # Проверка по точному имени класса (регистр важен)
+                # Проверка по точному имени класса без учёта регистра.
+                # Однословные подписи в корне JAR могут совпасть с именами
+                # обфусцированных классов клиента (esp.class) и не считаются
+                # признаком чита; составные подписи ловятся везде.
                 if "/" in name:
-                    basename = name[name.rfind("/") + 1 :]
+                    basename = name[name.rfind("/") + 1:]
                 else:
                     basename = name
 
-                if basename in CHEAT_CLASSES:
-                    desc = f"Найден класс: {basename}"
+                original = _CHEAT_CLASSES_BY_LOWER.get(basename.lower())
+                if original is not None:
+                    if _signature_tokens(original) == 1 and "/" not in name:
+                        continue
+
+                    desc = f"Найден класс: {original}"
                     if desc not in found:
                         found.append(desc)
 
-    except Exception:
-        # При ошибке чтения JAR возвращаем пустой список
-        pass
+    except zipfile.BadZipFile:
+        return found, "повреждённый ZIP/JAR"
+    except OSError as e:
+        return found, f"ошибка доступа к файлу: {e}"
+    except Exception as e:
+        return found, f"ошибка чтения JAR: {e}"
 
-    return found
-
-
-def check_special_hash(file_hash: str) -> str | None:
-    """
-    Проверяет хеш файла на специальные метки.
-    Возвращает сообщение или None.
-    """
-    if not file_hash:
-        return None
-    return SPECIAL_HASHES.get(file_hash.upper())
+    return found, None

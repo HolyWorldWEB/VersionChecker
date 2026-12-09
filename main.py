@@ -3,44 +3,24 @@ import sys
 import hashlib
 import zipfile
 import datetime
-from pathlib import Path
 import time
 from collections import defaultdict
 
 # Импорт баз данных
 from hashes import MINECRAFT_HASHES
-from cheat_names import is_cheat_filename, get_detected_cheat
-from cheat_packages import scan_jar_for_cheats, check_special_hash
+from cheat_names import find_cheat_name
+from cheat_packages import scan_jar_for_cheats
 
-# Информация о программе
-APP_NAME = "Minecraft Version Checker"
-APP_VERSION = "1.0.3"
-APP_AUTHOR = "holyworld"
-
-
-def is_frozen():
-    """Проверка, скомпилирован ли скрипт в EXE"""
-    return hasattr(sys, 'frozen')
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, OSError):
+        pass
 
 
-def get_base_path():
-    """Получение базового пути (рабочая директория для EXE)"""
-    if is_frozen():
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-def print_colored(text, color_code="\033[0m"):
-    """Цветной вывод в консоль"""
-    colors = {
-        "red": "\033[91m",
-        "green": "\033[92m",
-        "yellow": "\033[93m",
-        "cyan": "\033[96m",
-        "gray": "\033[90m",
-        "reset": "\033[0m"
-    }
-    print(f"{colors.get(color_code, '')}{text}{colors['reset']}")
+def clear_screen():
+    """Очистка экрана в консоли"""
+    os.system('cls' if os.name == 'nt' else 'clear')
 
 
 def main_menu():
@@ -58,7 +38,6 @@ def main_menu():
 
 class MinecraftHashChecker:
     def __init__(self):
-        self.script_dir = Path(__file__).parent if "__file__" in globals() else Path.cwd()
         self.reference_hashes = MINECRAFT_HASHES.copy()
 
     def find_minecraft_installations(self):
@@ -77,7 +56,7 @@ class MinecraftHashChecker:
         found_paths = []
 
         for path in possible_paths:
-            if os.path.exists(path):
+            if os.path.isdir(path):
                 found_paths.append(path)
                 print(f"✅ Найден: {path}")
 
@@ -89,12 +68,12 @@ class MinecraftHashChecker:
 
         try:
             with open(filepath, 'rb') as f:
-                for chunk in iter(lambda: f.read(4096), b''):
+                for chunk in iter(lambda: f.read(65536), b''):
                     hash_func.update(chunk)
 
             return hash_func.hexdigest().upper()
 
-        except Exception as e:
+        except OSError as e:
             print(f"    ⚠️ Ошибка чтения файла {filepath}: {e}")
             return None
 
@@ -128,7 +107,7 @@ class MinecraftHashChecker:
         if not versions_path:
             for root, dirs, files in os.walk(minecraft_path):
                 for file in files:
-                    if file.endswith('.jar'):
+                    if file.lower().endswith('.jar'):
                         jar_files.append(os.path.join(root, file))
 
             return jar_files
@@ -145,7 +124,7 @@ class MinecraftHashChecker:
                     folder_path = os.path.join(versions_path, folder)
 
                     for file in os.listdir(folder_path):
-                        if file.endswith('.jar'):
+                        if file.lower().endswith('.jar'):
                             jar_files.append(os.path.join(folder_path, file))
 
             except Exception as e:
@@ -153,164 +132,149 @@ class MinecraftHashChecker:
 
         return jar_files
 
-    def run_check(self):
-        """Основная функция проверки хешей"""
-        print("=== Проверка хешей Minecraft ===")
-        print("Ищу установки Minecraft...")
+    def check_jar(self, jar_path):
+        """
+        Полная проверка одного JAR файла.
 
-        # Поиск установок
-        found_paths = self.find_minecraft_installations()
+        Возвращает (status, lines), где status:
+          clean    - хеш совпал с эталонным;
+          mismatch - имя известно, хеш не совпал;
+          unknown  - имя неизвестно, признаки чита не найдены;
+          cheat    - чит (по имени или содержимому);
+          error    - файл не удалось прочитать или проверить.
+        """
+        jar_name = os.path.basename(jar_path)
 
-        # Если не нашли — запрашиваем путь
-        if not found_paths:
-            print("❌ Minecraft не найден в стандартных местах.")
+        keyword, full_match = find_cheat_name(jar_name)
 
-            manual_path = input("Укажите путь к папке Minecraft: ").strip()
+        if keyword is not None:
+            if full_match:
+                return "cheat", [f"    ❌ ЧИТ: {jar_name}"]
 
-            if manual_path and os.path.exists(manual_path):
-                found_paths.append(manual_path)
+            return "cheat", [f"    ❌ ЧИТ: {jar_name} (найдено: {keyword})"]
 
-            else:
-                print("❌ Указанный путь не существует.")
-                input("Нажмите Enter для возврата...")
-                return
+        # Проверка по эталонному хешу
+        if jar_name in self.reference_hashes:
+            expected_hash = self.reference_hashes[jar_name]
+            actual_hash = self.calculate_file_hash(jar_path)
 
-        # Меню выбора установки
-        print("\n📁 НАЙДЕННЫЕ УСТАНОВКИ:")
+            if actual_hash is None:
+                return "error", [f"    ⚠️ ОШИБКА: {jar_name} (не удалось прочитать файл)"]
 
-        for i, path in enumerate(found_paths, 1):
-            print(f"  [{i}] {path}")
+            if actual_hash == expected_hash:
+                return "clean", [f"    ✅ {jar_name}"]
 
-        print("  [A] Проверить все")
-        print()
+            deep_kind, deep_details = self.deep_scan_jar(jar_path)
 
-        choice = input("Выберите номер установки (или A для всех): ").strip().upper()
+            if deep_kind == "cheat":
+                lines = [f"    ❌ ЧИТ: {jar_name} (хеш не совпадает)"]
+                lines.extend(deep_details)
+                return "cheat", lines
 
-        selected_paths = []
+            return "mismatch", [f"    ❌ {jar_name} (хеш не совпадает)"]
 
-        if choice == "A":
-            selected_paths = found_paths
+        # Неизвестное имя — глубокий скан содержимого
+        deep_kind, deep_details = self.deep_scan_jar(jar_path)
 
-        else:
-            try:
-                index = int(choice) - 1
+        if deep_kind == "cheat":
+            lines = [f"    ❌ ЧИТ: {jar_name}"]
+            lines.extend(deep_details)
+            return "cheat", lines
 
-                if 0 <= index < len(found_paths):
-                    selected_paths.append(found_paths[index])
+        if deep_kind == "error":
+            return "error", [f"    ⚠️ НЕ УДАЛОСЬ ПРОВЕРИТЬ: {jar_name} ({deep_details[0]})"]
 
-                else:
-                    print("❌ Неверный выбор.")
-                    input("Нажмите Enter для возврата...")
-                    return
+        return "unknown", [f"    ⚠️ НЕИЗВЕСТНО: {jar_name}"]
 
-            except ValueError:
-                print("❌ Неверный выбор.")
-                input("Нажмите Enter для возврата...")
-                return
+    def deep_scan_jar(self, jar_path):
+        """
+        Глубокий скан содержимого JAR: чит-пакеты и чит-классы.
 
-        # Основная проверка
-        total_checked = 0
-        total_matches = 0
-        total_mismatches = 0
-        total_unknown = 0
-        total_cheats = 0
+        Возвращает (kind, details), где kind:
+          cheat   - найдены признаки чита;
+          unknown - признаков нет;
+          error   - архив повреждён или недоступен, результат неполный.
 
-        for installation in selected_paths:
-            jar_files = self.check_installation(installation)
+        details — строки с найденными признаками (без заголовка).
+        """
+        found, error = scan_jar_for_cheats(jar_path)
 
-            if not jar_files:
-                print("  ⚠️ В этой установке нет файлов для проверки")
-                continue
+        details = [f"       📦 {item}" for item in found]
 
-            print(f"\n🔍 Проверяю: {installation}")
-            print(f"  📊 Найдено JAR файлов: {len(jar_files)}")
+        if found:
+            return "cheat", details
 
-            for jar_path in jar_files:
-                total_checked += 1
-                jar_name = os.path.basename(jar_path)
+        if error:
+            return "error", [error]
 
-                # Проверка по названию чита
-                if is_cheat_filename(jar_name):
-                    detected_cheat = get_detected_cheat(jar_name)
-                    print(f"    ❌ ЧИТ: {jar_name} ({detected_cheat})")
-                    total_cheats += 1
-                    continue
+        return "unknown", []
 
-                # Проверка по хешу
-                if jar_name in self.reference_hashes:
-                    expected_hash = self.reference_hashes[jar_name]
-                    actual_hash = self.calculate_file_hash(jar_path)
 
-                    if actual_hash:
-                        if actual_hash == expected_hash:
-                            print(f"    ✅ {jar_name}")
-                            total_matches += 1
+def new_totals():
+    """Пустые счётчики проверки JAR"""
+    return {
+        "total": 0,
+        "clean": 0,
+        "mismatch": 0,
+        "unknown": 0,
+        "cheat": 0,
+        "error": 0,
+    }
 
-                        else:
-                            print(f"    ❌ {jar_name} (хеш не совпадает)")
-                            total_mismatches += 1
 
-                else:
-                    # Неизвестная версия — глубокий скан
-                    actual_hash = self.calculate_file_hash(jar_path)
+def add_totals(totals, extra):
+    """Добавляет счётчики extra в totals"""
+    for key in totals:
+        totals[key] += extra[key]
 
-                    if actual_hash:
-                        deep_scan = scan_jar_for_cheats(jar_path)
 
-                        # Проверка специальных хешей внутри JAR
-                        special_messages = []
+def scan_jar_collection(checker, jar_files):
+    """
+    Проверяет список JAR файлов и печатает результаты.
+    Возвращает счётчики (см. new_totals).
+    """
+    totals = new_totals()
 
-                        try:
-                            with zipfile.ZipFile(jar_path, 'r') as zf:
-                                for info in zf.infolist():
-                                    if info.filename.endswith('.class'):
-                                        data = zf.read(info.filename)
-                                        h = hashlib.sha256(data).hexdigest().upper()
-                                        msg = check_special_hash(h)
+    for jar_path in jar_files:
+        totals["total"] += 1
 
-                                        if msg:
-                                            special_messages.append(msg)
+        status, lines = checker.check_jar(jar_path)
 
-                        except Exception:
-                            pass
+        for line in lines:
+            print(line)
 
-                        if deep_scan or special_messages:
-                            print(f"    ❌ ЧИТ: {jar_name}")
+        totals[status] += 1
 
-                            for item in deep_scan:
-                                print(f"       📦 {item}")
+    return totals
 
-                            for msg in set(special_messages):
-                                print(f"       🔍 {msg}")
 
-                            total_cheats += 1
+def print_jar_summary(totals, paths_label, paths_count):
+    """Итоговый отчет по проверке JAR (режимы 1 и 59)"""
+    print("\n" + "=" * 60)
+    print("ИТОГОВЫЙ ОТЧЕТ")
+    print("=" * 60)
+    print(f"{paths_label}: {paths_count}")
+    print(f"Проверено файлов: {totals['total']}")
+    print(f"✅ Чистых: {totals['clean']}")
+    print(f"❌ Не совпадает хеш: {totals['mismatch']}")
+    print(f"⚠️ Неизвестных версий: {totals['unknown']}")
+    print(f"⚠️ Ошибок проверки: {totals['error']}")
 
-                        else:
-                            print(f"    ⚠️ НЕИЗВЕСТНО: {jar_name}")
-                            total_unknown += 1
+    if totals["cheat"] > 0:
+        print(f"🚫 ОБНАРУЖЕНО ЧИТОВ: {totals['cheat']}")
 
-        # Итоговый отчет
-        print("\n" + "=" * 60)
-        print("ИТОГОВЫЙ ОТЧЕТ")
-        print("=" * 60)
-        print(f"Проверено установок: {len(selected_paths)}")
-        print(f"Проверено файлов: {total_checked}")
-        print(f"✅ Чистых: {total_matches}")
-        print(f"❌ Не совпадает хеш: {total_mismatches}")
-        print(f"⚠️ Неизвестных версий: {total_unknown}")
-
-        if total_cheats > 0:
-            print(f"🚫 ОБНАРУЖЕНО ЧИТОВ: {total_cheats}")
-
-        print("=" * 60)
-
-        input("\nНажмите Enter для возврата в главное меню...")
+    print("=" * 60)
 
 
 def check_jar_file(jar_path):
     """
     Проверяет JAR файл LabyMod только по времени
     компиляции/модификации .class файлов.
+
+    Возвращает (status, message), где status:
+      clean      - отклонений по датам не найдено;
+      suspicious - найдены классы с датами вне основной группы;
+      error      - файл не удалось проверить (ошибка/нет классов).
     """
 
     try:
@@ -318,42 +282,39 @@ def check_jar_file(jar_path):
             class_files = []
 
             for entry in jar.infolist():
-                if entry.filename.endswith('.class'):
+                if not entry.filename.endswith('.class'):
+                    continue
+
+                try:
                     mod_time = datetime.datetime(*entry.date_time)
-                    class_files.append((entry.filename, mod_time))
+                except (ValueError, OverflowError):
+                    return ("error", f"❌ Некорректная дата у {entry.filename}")
+
+                class_files.append((entry.filename, mod_time))
 
             if not class_files:
-                return "❌ Нет классов для проверки"
+                return ("error", "❌ Нет классов для проверки")
 
             # Группируем классы по времени до минуты
             time_groups = defaultdict(list)
 
             for filename, file_time in class_files:
-                time_key = file_time.replace(
-                    second=0,
-                    microsecond=0
-                )
-
+                time_key = file_time.replace(second=0, microsecond=0)
                 time_groups[time_key].append(filename)
 
             if not time_groups:
-                return "❌ Не удалось проанализировать время"
+                return ("error", "❌ Не удалось проанализировать время")
 
             # Находим основную группу —
             # время, в которое собрано большинство классов
-            main_group_time = max(
-                time_groups.items(),
-                key=lambda x: len(x[1])
-            )[0]
+            main_group_time = max(time_groups.items(), key=lambda x: len(x[1]))[0]
 
             # Ищем классы, которые отличаются
             # от основной группы более чем на 1 минуту
             suspicious = []
 
             for filename, file_time in class_files:
-                time_diff = abs(
-                    (file_time - main_group_time).total_seconds()
-                )
+                time_diff = abs((file_time - main_group_time).total_seconds())
 
                 if time_diff > 60:
                     suspicious.append(filename)
@@ -362,7 +323,7 @@ def check_jar_file(jar_path):
             suspicious_count = len(suspicious)
 
             if suspicious_count == 0:
-                return "✅ Чисто"
+                return ("clean", "✅ Чисто")
 
             result = (
                 f"⚠️ Подозрительно: "
@@ -378,10 +339,14 @@ def check_jar_file(jar_path):
                     f"{len(suspicious) - 10}\n"
                 )
 
-            return result.strip()
+            return ("suspicious", result.strip())
 
+    except zipfile.BadZipFile:
+        return ("error", "❌ Повреждённый JAR (ZIP)")
+    except OSError as e:
+        return ("error", f"❌ Ошибка доступа к файлу: {e}")
     except Exception as e:
-        return f"❌ Ошибка при проверке: {e}"
+        return ("error", f"❌ Ошибка при проверке: {e}")
 
 
 def find_labymod_jars():
@@ -393,39 +358,20 @@ def find_labymod_jars():
         return []
 
     versions_paths = [
-        os.path.join(
-            appdata,
-            '.tlauncher',
-            'legacy',
-            'Minecraft',
-            'game',
-            'versions'
-        ),
-        os.path.join(
-            appdata,
-            '.tlauncher',
-            'minecraft',
-            'versions'
-        ),
-        os.path.join(
-            appdata,
-            '.minecraft',
-            'versions'
-        ),
+        os.path.join(appdata, '.tlauncher', 'legacy', 'Minecraft', 'game', 'versions'),
+        os.path.join(appdata, '.tlauncher', 'minecraft', 'versions'),
+        os.path.join(appdata, '.minecraft', 'versions'),
     ]
 
     found_jars = []
 
     for versions_dir in versions_paths:
-        if not os.path.exists(versions_dir):
+        if not os.path.isdir(versions_dir):
             continue
 
         try:
             for item in os.listdir(versions_dir):
-                item_path = os.path.join(
-                    versions_dir,
-                    item
-                )
+                item_path = os.path.join(versions_dir, item)
 
                 if os.path.isdir(item_path):
                     for file in os.listdir(item_path):
@@ -433,17 +379,35 @@ def find_labymod_jars():
                             file.lower().endswith('.jar')
                             and 'labymod' in file.lower()
                         ):
-                            jar_path = os.path.join(
-                                item_path,
-                                file
-                            )
-
+                            jar_path = os.path.join(item_path, file)
                             found_jars.append(jar_path)
 
-        except Exception:
+        except OSError as e:
+            print(f"⚠️ Нет доступа к папке {versions_dir}: {e}")
             continue
 
     return found_jars
+
+
+def check_labymod_jars(jars):
+    """Проверяет список LabyMod клиентов и печатает результаты"""
+
+    if not jars:
+        print("❌ LabyMod клиенты не найдены")
+        return
+
+    print(f"Найдено LabyMod клиентов: {len(jars)}\n")
+
+    for jar_path in jars:
+        jar_name = os.path.basename(jar_path)
+        folder_name = os.path.basename(os.path.dirname(jar_path))
+
+        print(f"📁 {folder_name}/{jar_name}")
+
+        _, result = check_jar_file(jar_path)
+        print(result)
+
+        print("-" * 50)
 
 
 def run_labymod_checker():
@@ -460,63 +424,21 @@ def run_labymod_checker():
         custom_path = input(
             "Введите путь к JAR файлу "
             "(или Enter для выхода): "
-        ).strip()
+        ).strip().strip('"').strip("'")
 
-        if custom_path and os.path.exists(custom_path):
+        if custom_path and os.path.isfile(custom_path):
             jars = [custom_path]
+
+        elif custom_path:
+            print(f"❌ Файл не существует или это не файл: {custom_path}")
+
+            input("Нажмите Enter для возврата в главное меню...")
+            return
 
         else:
             return
 
-    print(f"Найдено LabyMod клиентов: {len(jars)}\n")
-
-    all_clean = True
-    suspicious_clients = []
-
-    for jar_path in jars:
-        jar_name = os.path.basename(jar_path)
-        folder_name = os.path.basename(
-            os.path.dirname(jar_path)
-        )
-
-        print(f"📁 {folder_name}/{jar_name}")
-
-        # Единственная проверка LabyMod —
-        # даты классов внутри JAR
-        result_dates = check_jar_file(jar_path)
-
-        is_suspicious_dates = (
-            "Подозрительно" in result_dates
-            or "⚠️" in result_dates
-        )
-
-        if is_suspicious_dates:
-            all_clean = False
-
-            print(result_dates)
-
-            suspicious_clients.append(
-                (jar_path, result_dates)
-            )
-
-        else:
-            print(result_dates)
-
-        print("-" * 50)
-
-    # Итоговый вывод
-    print("\n" + "=" * 50)
-
-    if all_clean:
-        print("✅ Все клиенты чистые")
-
-    else:
-        print(
-            f"⚠️ Найдено подозрительных клиентов: "
-            f"{len(suspicious_clients)}"
-        )
-
-    print("=" * 50)
+    check_labymod_jars(jars)
 
     input(
         "\nНажмите Enter для возврата "
@@ -524,31 +446,195 @@ def run_labymod_checker():
     )
 
 
+def run_check():
+    """Основная функция проверки хешей (пункт меню 1)"""
+    checker = MinecraftHashChecker()
+
+    print("=== Проверка хешей Minecraft ===")
+    print("Ищу установки Minecraft...")
+
+    # Поиск установок
+    found_paths = checker.find_minecraft_installations()
+
+    # Если не нашли — запрашиваем путь
+    if not found_paths:
+        print("❌ Minecraft не найден в стандартных местах.")
+
+        manual_path = input("Укажите путь к папке Minecraft: ").strip().strip('"').strip("'")
+
+        if manual_path and os.path.isdir(manual_path):
+            found_paths.append(manual_path)
+
+        elif manual_path and os.path.exists(manual_path):
+            print("❌ Указанный путь не является папкой.")
+            input("Нажмите Enter для возврата...")
+            return
+
+        else:
+            print("❌ Указанный путь не существует.")
+            input("Нажмите Enter для возврата...")
+            return
+
+    # Меню выбора установки
+    print("\n📁 НАЙДЕННЫЕ УСТАНОВКИ:")
+
+    for i, path in enumerate(found_paths, 1):
+        print(f"  [{i}] {path}")
+
+    print("  [A] Проверить все")
+    print()
+
+    choice = input("Выберите номер установки (или A для всех): ").strip().upper()
+
+    selected_paths = []
+
+    if choice == "A":
+        selected_paths = found_paths
+
+    else:
+        try:
+            index = int(choice) - 1
+
+            if 0 <= index < len(found_paths):
+                selected_paths.append(found_paths[index])
+
+            else:
+                print("❌ Неверный выбор.")
+                input("Нажмите Enter для возврата...")
+                return
+
+        except ValueError:
+            print("❌ Неверный выбор.")
+            input("Нажмите Enter для возврата...")
+            return
+
+    # Основная проверка
+    totals = new_totals()
+
+    for installation in selected_paths:
+        jar_files = checker.check_installation(installation)
+
+        if not jar_files:
+            print("  ⚠️ В этой установке нет файлов для проверки")
+            continue
+
+        print(f"\n🔍 Проверяю: {installation}")
+        print(f"  📊 Найдено JAR файлов: {len(jar_files)}")
+
+        add_totals(totals, scan_jar_collection(checker, jar_files))
+
+    print_jar_summary(totals, "Проверено установок", len(selected_paths))
+
+    input("\nНажмите Enter для возврата в главное меню...")
+
+
+def run_test_mode():
+    """
+    Скрытый режим тестирования (код 59).
+
+    Проверяет папку, указанную вручную: JAR файлы в самой папке
+    и в подпапках первого уровня. Для обычных версий используется
+    конвейер режима 1, затем проверяются LabyMod клиенты,
+    найденные в этой же папке.
+    """
+    checker = MinecraftHashChecker()
+
+    print("=== Режим тестирования ===")
+    print("Укажите папку версий: внутри — подпапки с JAR файлами.")
+    print("JAR файлы, лежащие прямо в указанной папке, тоже проверяются.")
+    print("Пустой ввод — возврат в меню.")
+
+    target = input("Путь к папке: ").strip().strip('"').strip("'")
+
+    if not target:
+        return
+
+    target_path = os.path.abspath(target)
+
+    # Проверка пути
+    if not os.path.exists(target_path):
+        print(f"❌ Путь не существует: {target_path}")
+        input("\nНажмите Enter для возврата в главное меню...")
+        return
+
+    if not os.path.isdir(target_path):
+        print(f"❌ Это не папка: {target_path}")
+        input("\nНажмите Enter для возврата в главное меню...")
+        return
+
+    # Сбор JAR: сама папка + подпапки первого уровня
+    try:
+        entries = sorted(os.listdir(target_path))
+    except OSError as e:
+        print(f"❌ Нет доступа к папке: {e}")
+        input("\nНажмите Enter для возврата в главное меню...")
+        return
+
+    jar_files = []
+
+    for entry in entries:
+        item_path = os.path.join(target_path, entry)
+
+        if os.path.isfile(item_path) and entry.lower().endswith('.jar'):
+            jar_files.append(item_path)
+
+        elif os.path.isdir(item_path):
+            try:
+                for file in sorted(os.listdir(item_path)):
+                    file_path = os.path.join(item_path, file)
+
+                    if os.path.isfile(file_path) and file.lower().endswith('.jar'):
+                        jar_files.append(file_path)
+
+            except OSError as e:
+                print(f"  ⚠️ Нет доступа к папке {entry}: {e}")
+
+    if not jar_files:
+        print(f"❌ JAR файлы не найдены: {target_path}")
+        input("\nНажмите Enter для возврата в главное меню...")
+        return
+
+    print(f"\n🔍 Проверяю: {target_path}")
+    print(f"  📊 Найдено JAR файлов: {len(jar_files)}")
+
+    totals = scan_jar_collection(checker, jar_files)
+
+    print_jar_summary(totals, "Проверено папок", 1)
+
+    # LabyMod клиенты из той же папки
+    laby_jars = [
+        p for p in jar_files
+        if 'labymod' in os.path.basename(p).lower()
+    ]
+
+    print("\n🔍 Проверка LabyMod клиентов")
+    print("=" * 50)
+
+    check_labymod_jars(laby_jars)
+
+    input("\nНажмите Enter для возврата в главное меню...")
+
+
 def main():
     """Главная функция"""
 
     while True:
-        # Очистка экрана
-        os.system(
-            'cls' if os.name == 'nt' else 'clear'
-        )
+        clear_screen()
 
         choice = main_menu()
 
         if choice == '1':
-            os.system(
-                'cls' if os.name == 'nt' else 'clear'
-            )
-
-            checker = MinecraftHashChecker()
-            checker.run_check()
+            clear_screen()
+            run_check()
 
         elif choice == '2':
-            os.system(
-                'cls' if os.name == 'nt' else 'clear'
-            )
-
+            clear_screen()
             run_labymod_checker()
+
+        elif choice == '59':
+            # Скрытый режим тестирования (в меню не отображается)
+            clear_screen()
+            run_test_mode()
 
         elif choice == '3':
             print("Выход из программы...")
